@@ -1,0 +1,51 @@
+# environment.yml — conda env for PG-ControlNet.
+#
+# Install:
+#     conda env create -p ./pgcn_env -f environment.yml
+#     conda activate ./pgcn_env
+#
+# `setup.sh` creates this env automatically on first run.
+#
+# Python 3.10 + PyTorch 2.5.1 / CUDA 11.8 (broadest driver compatibility).
+# Bump to cu121/cu124 if your driver supports it.
+name: pgcn_env
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+  - pip:
+      # PyTorch (CUDA 11.8) — the index URL must precede the torch lines.
+      - --extra-index-url https://download.pytorch.org/whl/cu118
+      - torch==2.5.1+cu118
+      - torchvision==0.20.1+cu118
+
+      # Lightning + metrics
+      - lightning
+      - torchmetrics[image]
+
+      # HuggingFace stack. Diffusers is pulled from main because we use APIs
+      # ahead of the latest PyPI release; pin to a tagged version once stable.
+      - https://github.com/huggingface/diffusers/archive/refs/heads/main.zip
+      - transformers==4.46.3
+      - accelerate
+      - safetensors
+      - peft
+      - huggingface_hub
+
+      # Data / image utilities
+      - pycocotools
+      - opencv-python-headless
+      - scipy
+      - scikit-image
+      - scikit-learn==1.6.1
+      - matplotlib
+
+      # CLI + logging + optimizers
+      - tqdm
+      - rich
+      - einops
+      - prodigyopt
+      - wandb
+      - gdown
