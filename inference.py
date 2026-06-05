@@ -2,25 +2,28 @@
 inference.py — deblur an image with PG-ControlNet.
 
 Modes:
-  --coco                            sample from COCO val (uses its own caption + kernel).
-  --input <img> [--psf <kernel>]    your image; with --psf, use an external PSF.
+  --coco                          sample from COCO val (uses its own caption + descriptor field).
+  --input <img> --psf <desc>      your image plus a precomputed PSF descriptor field.
 
-All inference runs at 512×512 (the SD-1.5 resolution the model was trained
-on). Inputs are center-cropped square and resized — aspect ratios are
-preserved.
+The PSF descriptor field is a 3D array of shape (128, H, W) — the
+per-pixel, PCA-compressed kernel encoding the model was trained on.
+Format: .npy or .pt; leading batch dim and (H, W, 128) layouts are
+auto-handled. The descriptor is resized to match the image grid.
+
+512x512 is the recommended resolution (matches training). The
+pipeline accepts any size whose height and width are multiples of 64;
+quality and speed both degrade away from the training resolution.
+Upload-mode inputs are rounded down to the nearest multiple of 64.
 
 See `inference.py --help` for the full flag list.
 """
 
 import argparse
 import os
-import pickle
 import sys
 import time
 from pathlib import Path
 
-# Allow caller to pick the GPU via CUDA_VISIBLE_DEVICES; otherwise default to 0.
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 import numpy as np
@@ -31,7 +34,6 @@ from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from src.dataset import gen_kernel
 from src.models_PG_Control import PGControlNetModel
 
 from diffusers import (
@@ -76,10 +78,8 @@ DEFAULT_CKPT    = os.environ.get("PGCN_CKPT", str(WEIGHTS_ROOT / "weights" / "pg
 PCA_PATH        = WEIGHTS_ROOT / "weights" / "pca_model_33x33_128comp.pkl"
 KERNEL_MAT      = WEIGHTS_ROOT / "weights" / "custom_blur_centered.mat"
 
-KERNEL_SIZE = 33    # the PCA model was trained on 33×33 kernels
-IMG_SIZE    = 512   # SD-1.5 native — all inference runs at this resolution
-
-IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+PCA_DIM   = 128   # descriptor channels (matches the 131 = 3 + 128 control input)
+IMG_SIZE  = 512   # SD-1.5 native; used for the COCO dataset and as the recommended upload size
 
 MIN_CONFIG = {
     "base_model_id": "runwayml/stable-diffusion-v1-5",
@@ -91,86 +91,84 @@ MIN_CONFIG = {
 
 
 # ── Image I/O ───────────────────────────────────────────────────────────────
-def load_image_512(path: Path) -> Image.Image:
-    """Open an image, center-crop to a square, resize to 512x512 (preserves aspect ratio)."""
+def load_image(path: Path, multiple_of: int = 64) -> Image.Image:
+    """
+    Open an RGB image at its native size, rounded DOWN to the nearest multiple
+    of `multiple_of` per side (default 64 — SD-1.5's latent stride). No
+    center-cropping. 512x512 input passes through unchanged.
+    """
     img = Image.open(path).convert("RGB")
     w, h = img.size
-    s = min(w, h)
-    left = (w - s) // 2
-    top  = (h - s) // 2
-    return img.crop((left, top, left + s, top + s)).resize((IMG_SIZE, IMG_SIZE), Image.LANCZOS)
+    nw = max(multiple_of, (w // multiple_of) * multiple_of)
+    nh = max(multiple_of, (h // multiple_of) * multiple_of)
+    if (nw, nh) != (w, h):
+        img = img.resize((nw, nh), Image.LANCZOS)
+    return img
 
 
-# ── PSF loading / synthesis ─────────────────────────────────────────────────
-def load_psf(path: Path) -> np.ndarray:
-    """Load a PSF from .mat / .npy / image — return a normalized (K,K) float32 array summing to 1."""
+# ── PSF descriptor field loading ────────────────────────────────────────────
+def load_descriptor(path: Path) -> np.ndarray:
+    """
+    Load a 3D PSF descriptor field from .npy or .pt.
+
+    Returns an array of shape (128, H, W), channels-first. Common variations
+    are accepted: a leading batch dim (1, 128, H, W) is squeezed, and a
+    channels-last layout (H, W, 128) is transposed. Spatial size is
+    interpolated to match the image inside `build_control`.
+    """
     ext = path.suffix.lower()
-    if ext == ".mat":
-        try:
-            from scipy.io import loadmat
-        except ImportError as e:
-            raise RuntimeError("Reading .mat PSFs requires scipy — `pip install scipy`.") from e
-        md = loadmat(str(path))
-        arrays = [v for k, v in md.items() if not k.startswith("__") and isinstance(v, np.ndarray) and v.ndim == 2]
-        if not arrays:
-            raise ValueError(f"No 2D array found inside {path}")
-        kernel = arrays[0].astype(np.float32)
-    elif ext == ".npy":
-        kernel = np.load(str(path)).astype(np.float32)
-        if kernel.ndim != 2:
-            raise ValueError(f"PSF in {path} must be 2D, got shape {kernel.shape}")
-    elif ext in IMG_EXTS:
-        kernel = np.asarray(Image.open(path).convert("L"), dtype=np.float32)
+    if ext == ".npy":
+        arr = np.load(str(path))
+    elif ext in (".pt", ".pth"):
+        t = torch.load(str(path), map_location="cpu", weights_only=False)
+        if isinstance(t, dict):
+            for k in ("descriptor", "psf", "blur_pca", "cond_1"):
+                if k in t:
+                    t = t[k]
+                    break
+            else:
+                raise ValueError(
+                    f"Descriptor file {path} is a dict; expected one of "
+                    f"keys ('descriptor', 'psf', 'blur_pca', 'cond_1')."
+                )
+        arr = t.detach().cpu().numpy() if hasattr(t, "detach") else np.asarray(t)
     else:
-        raise ValueError(f"Unsupported PSF extension: {ext} (expected .mat/.npy/image)")
+        raise ValueError(f"Unsupported descriptor extension: {ext} (expected .npy or .pt).")
 
-    if kernel.shape != (KERNEL_SIZE, KERNEL_SIZE):
-        kernel = np.asarray(
-            Image.fromarray(kernel).resize((KERNEL_SIZE, KERNEL_SIZE), Image.BILINEAR),
-            dtype=np.float32,
+    arr = arr.astype(np.float32)
+    if arr.ndim == 4 and arr.shape[0] == 1:
+        arr = arr[0]
+    if arr.ndim != 3:
+        raise ValueError(f"Descriptor must be 3D, got shape {arr.shape}.")
+    if arr.shape[0] != PCA_DIM and arr.shape[-1] == PCA_DIM:
+        arr = arr.transpose(2, 0, 1)
+    if arr.shape[0] != PCA_DIM:
+        raise ValueError(
+            f"Descriptor must have {PCA_DIM} channels (channels-first or last); "
+            f"got shape {arr.shape}."
         )
-    s = kernel.sum()
-    if s <= 0:
-        raise ValueError(f"PSF in {path} sums to {s} — must be positive.")
-    return kernel / s
+    return arr
 
 
-def synth_psf(seed: int) -> np.ndarray:
-    """Plausible random motion blur via the vendored gen_kernel."""
-    np.random.seed(seed)
-    k = gen_kernel(k_size=np.array([KERNEL_SIZE, KERNEL_SIZE]), scale_factor=np.array([1, 1]))
-    return k.astype(np.float32)
-
-
-# ── Build the 131-channel control signal (3ch blur RGB + 128ch PCA-kernel map) ─
-def build_control(image_pil: Image.Image, kernel_np: np.ndarray, pca_model,
-                  device, dtype, blur_input: bool):
+# ── Build the 131-channel control signal (3ch blurry RGB + 128ch descriptor) ─
+def build_control(image_pil: Image.Image, desc_np: np.ndarray, device, dtype):
     """
-    image_pil   : 512×512 RGB. If `blur_input` is True we convolve it with
-                  `kernel_np` first; otherwise we trust it is the observed blurry image.
-    Returns: (blur_tensor, control_tensor) for the pipeline.
+    image_pil : RGB blurry observation (any size whose dims are multiples of 64).
+    desc_np   : (128, H, W) PSF descriptor field. Resized to the image grid if needed.
+
+    Returns: (blur_tensor [1,3,H,W] in [0,1], control_tensor [1,131,H,W]) for the pipeline.
     """
-    img = TF.to_tensor(image_pil).to(device=device, dtype=dtype)  # (3,H,W) ∈ [0,1]
-    C, H, W = img.shape
+    img = TF.to_tensor(image_pil).to(device=device, dtype=dtype)  # (3, H, W) in [0, 1]
+    _, H, W = img.shape
 
-    k = torch.from_numpy(kernel_np).to(device=device, dtype=dtype)
-    kH, _ = k.shape
-    pad = kH // 2
-    # depthwise conv2d: flip for true convolution; replicate-pad to avoid edge halos.
-    k_dw = k.flip(-2, -1).unsqueeze(0).unsqueeze(0).expand(C, 1, kH, kH).contiguous()
+    desc = torch.from_numpy(desc_np).to(device=device, dtype=dtype)  # (128, dH, dW)
+    if desc.shape[-2:] != (H, W):
+        desc = F.interpolate(desc.unsqueeze(0), size=(H, W),
+                             mode="bilinear", align_corners=False).squeeze(0)
 
-    if blur_input:
-        blur = F.conv2d(F.pad(img.unsqueeze(0), (pad,) * 4, mode="replicate"),
-                        k_dw, groups=C).squeeze(0).clamp(0, 1)
-    else:
-        blur = img
-
-    coeffs = pca_model.transform(kernel_np.reshape(1, -1).astype(np.float32)).astype(np.float32).reshape(-1)
-    pca_map = torch.from_numpy(coeffs).to(device=device, dtype=dtype).view(-1, 1, 1).expand(-1, H, W)
-
-    cond_0 = blur.unsqueeze(0)                                # (1,3,H,W)
-    control = torch.cat([cond_0, pca_map.unsqueeze(0)], dim=1)  # (1,131,H,W)
-    control[:, :3] = control[:, :3] * 2.0 - 1.0  # match training convention for the RGB block
+    cond_0 = img.unsqueeze(0)                                      # (1, 3, H, W)
+    control = torch.cat([cond_0, desc.unsqueeze(0)], dim=1)        # (1, 131, H, W)
+    control[:, :3] = control[:, :3] * 2.0 - 1.0                    # match training scaling
     return cond_0, control
 
 
@@ -252,6 +250,12 @@ def build_pipeline(ckpt_path: str, scheduler_name: str, device: str, dtype):
         print(f"No checkpoint found at {ckpt_path!r}; using random init (will produce noise).")
 
     model = model.to(device=device, dtype=dtype).eval()
+    # Wire the bridge forward hooks. They're normally installed by Lightning's
+    # on_train_start / on_validation_start, which never fire in standalone
+    # inference. Without this call the loaded bridge weights would never
+    # contribute to the forward pass and the model would behave like a
+    # vanilla ControlNet.
+    model._register_bridge_hooks()
 
     pipe = StableDiffusionControlNetPipeline(
         vae=model.vae, text_encoder=model.text_encoder, tokenizer=model.tokenizer,
@@ -280,17 +284,13 @@ def main():
                          'matches the training distribution (COCO captions) and '
                          'usually produces sharper output.')
     ap.add_argument("--psf", default=None,
-                    help="PSF descriptor for the input image. "
-                         "Generate one with e.g. "
-                         "https://github.com/GuillermoCarbajal/NonUniformBlurKernelEstimation. "
-                         "If omitted, falls back to a synthesized kernel (smoke-test only).")
-    ap.add_argument("--blur-input", action="store_true",
-                    help="Upload-mode eval/demo: pre-blur a clean input with the PSF before deblurring.")
+                    help="3D PSF descriptor field for the input image, shape (128, H, W). "
+                         "Accepted formats: .npy, .pt. Required in upload mode.")
     # Output + extras
     ap.add_argument("--output", required=True, help="Output image path.")
     ap.add_argument("--reference", default=None, help="Clean reference image for PSNR/SSIM.")
     ap.add_argument("--save-condition", action="store_true",
-                    help="Also save <name>_blur.png + <name>_psf.png next to the output.")
+                    help="Also save <name>_blur.png (the blurry input) next to the output.")
     # Model / sampler
     ap.add_argument("--ckpt", default=DEFAULT_CKPT, help=f"Checkpoint path (default: {DEFAULT_CKPT}).")
     ap.add_argument("--scheduler", choices=list(SCHEDULERS.keys()), default="dpm",
@@ -306,6 +306,8 @@ def main():
         ap.error("--coco and --input are mutually exclusive.")
     if not args.coco and not args.input:
         ap.error("Provide either --coco or --input <image>.")
+    if args.input and not args.psf:
+        ap.error("--input requires --psf <descriptor> (3D field, .npy or .pt).")
 
     assert torch.cuda.is_available(), "No CUDA device visible."
     device, dtype = args.device, torch.bfloat16
@@ -315,15 +317,6 @@ def main():
     print(f"ckpt           = {args.ckpt}")
     print(f"pretrained_ctrl= {PRETRAINED_CTRL}")
     print(f"weights_root   = {WEIGHTS_ROOT}")
-
-    if not PCA_PATH.exists():
-        raise FileNotFoundError(
-            f"PCA model not found at {PCA_PATH}.\n"
-            f"Hint: set PGCN_WEIGHTS_ROOT to the dir containing weights/pca_model_33x33_128comp.pkl, "
-            f"or run safe_run.sh once to auto-download the weights bundle."
-        )
-    with open(PCA_PATH, "rb") as f:
-        pca = pickle.load(f)
 
     model, pipe = build_pipeline(args.ckpt, args.scheduler, device, dtype)
 
@@ -336,17 +329,22 @@ def main():
         ref_pil = gt_pil  # COCO mode has built-in ground truth
         print(f"   prompt: {prompt!r}")
     else:
-        img_pil = load_image_512(Path(args.input))
-        kernel = load_psf(Path(args.psf)) if args.psf else synth_psf(args.seed)
-        cond_0, control = build_control(img_pil, kernel, pca, device, dtype, blur_input=args.blur_input)
+        img_pil = load_image(Path(args.input))
+        desc = load_descriptor(Path(args.psf))
+        cond_0, control = build_control(img_pil, desc, device, dtype)
         prompt = args.prompt
-        ref_pil = load_image_512(Path(args.reference)) if args.reference else None
+        ref_pil = load_image(Path(args.reference)) if args.reference else None
+
+    H, W = control.shape[-2], control.shape[-1]
+    if (H, W) != (IMG_SIZE, IMG_SIZE):
+        print(f"note: running at {H}x{W} (recommended is {IMG_SIZE}x{IMG_SIZE}; "
+              "quality and speed may degrade away from training resolution).")
 
     t0 = time.perf_counter()
     with torch.no_grad():
         out = pipe(
             prompt=prompt, image=control,
-            height=IMG_SIZE, width=IMG_SIZE,
+            height=H, width=W,
             num_inference_steps=args.steps, guidance_scale=args.guidance,
             generator=torch.Generator(device=device).manual_seed(args.seed),
         ).images[0]
@@ -360,12 +358,11 @@ def main():
     if args.save_condition:
         blur_pil = TF.to_pil_image(cond_0[0].float().clamp(0, 1).cpu())
         blur_pil.save(out_path.with_name(out_path.stem + "_blur.png"))
-        if not args.coco:  # only have a 2D kernel handle in upload mode
-            psf_vis = (kernel / kernel.max() * 255).astype(np.uint8)
-            Image.fromarray(psf_vis).save(out_path.with_name(out_path.stem + "_psf.png"))
 
     # Metrics.
     if ref_pil is not None:
+        if ref_pil.size != out.size:
+            ref_pil = ref_pil.resize(out.size, Image.LANCZOS)
         pred_np = np.asarray(out).astype(np.float32) / 255.0
         ref_np  = np.asarray(ref_pil).astype(np.float32) / 255.0
         psnr = compute_psnr(pred_np, ref_np)

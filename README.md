@@ -78,19 +78,21 @@ See [Paths and modes](#paths-and-modes) for the full variable list.
 ## Inference
 
 `inference.py` is the deblurring CLI; `infer.sh` activates the env and
-forwards arguments. Inference runs at 512×512 (the SD-1.5 resolution
-the model was trained on), with inputs center-cropped to a square. A
-typical invocation is the COCO demo, which pulls a random sample from
-COCO val along with its caption and pre-computed kernel and reports
-PSNR/SSIM against the ground truth:
+forwards arguments. 512×512 is the recommended resolution (matches
+training); the pipeline accepts any input whose height and width are
+multiples of 64, but quality and speed both degrade away from the
+training resolution. A typical invocation is the COCO demo, which
+pulls a random sample from COCO val along with its caption and
+pre-computed kernel and reports PSNR/SSIM against the ground truth:
 
 ```bash
 bash infer.sh --coco --sample-idx 7 --output out/coco7.png --save-condition
 ```
 
-By default the CLI operates on simulated data. Pass `--psf <kernel>`
-together with `--input <img>` to use an externally estimated PSF for
-real-life testing. See the
+For your own image, pass `--input <img> --psf <descriptor>` where
+`<descriptor>` is a precomputed 3D PSF descriptor field of shape
+`(128, H, W)` — the per-pixel, PCA-compressed kernel encoding the
+model was trained on. Accepted formats: `.npy`, `.pt`. See the
 [project page](https://hakkimotorcu.github.io/pg-controlnet-website/)
 for example runs and `inference.py --help` for the full flag list.
 
@@ -105,7 +107,7 @@ for example runs and `inference.py --help` for the full flag list.
 | `--seed` | 42 | |
 | `--ckpt` | `$PGCN_WEIGHTS_ROOT/weights/pg_controlnet.ckpt` | trained checkpoint (see [Pretrained weights](#pretrained-weights)) |
 | `--device` | `cuda:0` | |
-| `--save-condition` | off | also write `<name>_blur.png` and `<name>_psf.png` |
+| `--save-condition` | off | also write `<name>_blur.png` (the blurry input) |
 | `--reference` | none | clean reference for PSNR/SSIM |
 
 ## Training
